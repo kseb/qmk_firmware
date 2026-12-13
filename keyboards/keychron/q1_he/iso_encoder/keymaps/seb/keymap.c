@@ -86,65 +86,137 @@ static bool fn_held = false;
 
 typedef enum { P_NONE, P_DEFAULT, P_GAMING } pending_t;
 static volatile pending_t pending_profile = P_NONE;
-static volatile pending_t current_profile = P_DEFAULT;  // <- aktive Profil-Ansicht
+static volatile pending_t current_profile = P_DEFAULT; // aktive Profil-Ansicht
 
 // Down-States der drei Tasten unter Fn
 static bool p_down = false, g_down = false, d_down = false;
 
-// Beim Start: Profil 1 (Default) anwählen und Matrix in unseren "Manual"-Modus bringen
-void keyboard_post_init_user(void) {
-    // Profil 1 an Firmware schicken (wie gehabt)
+// ---- WAKE / IDLE ----
+// Wenn länger keine Taste gedrückt wurde und dann kommt ein Key: re-init ausführen
+static uint32_t last_key_timer = 0;
+static bool     wake_armed     = false;
+
+// Tuning (ms)
+#define WAKE_IDLE_THRESHOLD_MS  15000  // ab 15s "Idle" behandeln (kannst du auch 60s machen)
+#define WAKE_REAPPLY_DELAY_1_MS  3000   // erste Reapply-Welle
+#define WAKE_REAPPLY_DELAY_2_MS  4500  // zweite Reapply-Welle (Keychron ist manchmal langsam)
+
+// ---- Helpers: Keychron-Profil senden ----
+static inline void send_keychron_profile(pending_t p) {
     keyrecord_t r = (keyrecord_t){0};
-    r.event.pressed = true;  process_record_keychron_common(0x7E10, &r);
-    r.event.pressed = false; process_record_keychron_common(0x7E10, &r);
 
-    current_profile = P_DEFAULT;
-
-    // RGB-Matrix aktivieren und Effekte abschalten, damit nur unsere Indicators zeichnen
-    rgb_matrix_enable_noeeprom();
-    rgb_matrix_set_flags(LED_FLAG_NONE);
-}
-
-// ---- PROFIL AUSWAHL ----
-// Nach Fn-Release schicken wir den Profil-Keycode und aktualisieren current_profile
-static uint32_t send_cb(uint32_t d, void *a) {
-    pending_t p = pending_profile;
-    pending_profile = P_NONE;
-
-    keyrecord_t r = (keyrecord_t){0};
     switch (p) {
         case P_GAMING:
             r.event.pressed = true;  process_record_keychron_common(0x7E11, &r);
             r.event.pressed = false; process_record_keychron_common(0x7E11, &r);
-            current_profile = P_GAMING;
             break;
         case P_DEFAULT:
             r.event.pressed = true;  process_record_keychron_common(0x7E10, &r);
             r.event.pressed = false; process_record_keychron_common(0x7E10, &r);
-            current_profile = P_DEFAULT;
             break;
         default:
             break;
     }
+}
+
+// ---- Helpers: RGB in "Manual"-Modus bringen ----
+static inline void rgb_manual_mode_init(void) {
+    rgb_matrix_enable_noeeprom();
+
+    // Wichtig: Effekte global “aus” – wir zeichnen per rgb_matrix_indicators_user
+    rgb_matrix_set_flags(LED_FLAG_NONE);
+}
+
+// ---- Profile + RGB “sicher anwenden” ----
+static inline void apply_profile_and_rgb(pending_t p) {
+    // Profil an Keychron-FW
+    send_keychron_profile(p);
+
+    // RGB wieder in unseren “Manual”-Modus
+    rgb_manual_mode_init();
+
+    // und unser State
+    current_profile = p;
+}
+
+// ---- Boot: initial auf Default setzen ----
+void keyboard_post_init_user(void) {
+    last_key_timer = timer_read32();
+    wake_armed = false;
+
+    // Default-Profil setzen
+    apply_profile_and_rgb(P_DEFAULT);
+}
+
+// ---- PROFIL AUSWAHL (nach Fn-Release) ----
+static uint32_t send_profile_cb(uint32_t d, void *a) {
+    pending_t p = pending_profile;
+    pending_profile = P_NONE;
+
+    if (p == P_DEFAULT || p == P_GAMING) {
+        apply_profile_and_rgb(p);
+    }
     return 0;
 }
 
+// ---- WAKE CALLBACKS ----
+static uint32_t wake_reapply_cb(uint32_t d, void *a) {
+    // nach Wake: aktuellen Profilzustand nochmal “reindrücken”
+    apply_profile_and_rgb((pending_t)current_profile);
+
+    // alles, was während Standby “hängengeblieben” sein könnte, zurücksetzen
+    fn_held = false;
+    p_down = g_down = d_down = false;
+    pending_profile = P_NONE;
+
+    return 0;
+}
+
+// ---- INPUT HANDLING ----
 bool process_record_user(uint16_t keycode, keyrecord_t *record) {
-    // Fn-Status tracken (MO-Layer)
+    // ---------- Wake/Idle Detection ----------
+    if (record->event.pressed) {
+        uint32_t now = timer_read32();
+        uint32_t idle = timer_elapsed32(last_key_timer);
+
+        // wenn wir lange idle waren und jetzt kommt ein Key -> Wake-Reinit planen
+        if (idle > WAKE_IDLE_THRESHOLD_MS && !wake_armed) {
+            wake_armed = true;
+
+            // 2 Wellen, weil Keychron nach Wake oft “später” erst voll da ist
+            defer_exec(WAKE_REAPPLY_DELAY_1_MS, wake_reapply_cb, NULL);
+            defer_exec(WAKE_REAPPLY_DELAY_2_MS, wake_reapply_cb, NULL);
+        }
+
+        last_key_timer = now;
+    }
+
+    // Wenn wieder “normal” getippt wird, Wake-Arming wieder frei geben
+    // (sonst würdest du bei jedem Key wieder reapply'n)
+    if (wake_armed && record->event.pressed && timer_elapsed32(last_key_timer) < 50) {
+        // kleines Fenster: direkt nach dem Wake-Key lassen wir armed noch an;
+        // danach wird es automatisch wieder “normal”, weil last_key_timer aktualisiert wird.
+        // -> nix tun
+    }
+
+    // ---------- Fn Tracking ----------
     if (keycode == MO(MAC_FN) || keycode == MO(WIN_FN)) {
         if (record->event.pressed) {
             fn_held = true;
         } else {
             fn_held = false;
+
             if (pending_profile != P_NONE) {
-                // kurze Entprell-/Release-Verzögerung
-                defer_exec(120, send_cb, NULL);
+                defer_exec(3000, send_profile_cb, NULL);
+                defer_exec(4500, send_profile_cb, NULL);
             }
+
             p_down = g_down = d_down = false;
         }
+        // Fn nicht blockieren
     }
 
-    // Unter Fn: P/G/D für Combos abfangen und NICHT an Host senden
+    // ---------- Unter Fn: P/G/D als “Shortcut-Trigger” abfangen ----------
     if (fn_held) {
         if (keycode == KC_P || keycode == KC_G || keycode == KC_D) {
             if (record->event.pressed) {
@@ -153,8 +225,14 @@ bool process_record_user(uint16_t keycode, keyrecord_t *record) {
                 if (keycode == KC_D) d_down = true;
 
                 // Arming: Fn + P + G => Gaming, Fn + P + D => Default
-                if (p_down && g_down)       pending_profile = P_GAMING;
-                else if (p_down && d_down)  pending_profile = P_DEFAULT;
+                if (p_down && g_down) {
+                    pending_profile = P_GAMING;
+                    current_profile = P_GAMING;   // ← DAS ist die Ergänzung
+                }
+                else if (p_down && d_down) {
+                    pending_profile = P_DEFAULT;
+                    current_profile = P_DEFAULT;  // ← UND DAS
+                }
             } else {
                 if (keycode == KC_P) p_down = false;
                 if (keycode == KC_G) g_down = false;
@@ -164,42 +242,52 @@ bool process_record_user(uint16_t keycode, keyrecord_t *record) {
         }
     }
 
-    // Keychron-Common zuletzt
+    // ---------- Keychron Common zuletzt ----------
     if (!process_record_keychron_common(keycode, record)) {
         return false;
     }
+
+    // wake_armed zurücksetzen, sobald “der Moment” vorbei ist
+    // (hier pragmatisch: nach erstem normalen Event-Flow wieder freigeben)
+    if (wake_armed && record->event.pressed) {
+        // nach dem ersten echten Keypress lassen wir es noch armed;
+        // beim zweiten Key ist Keychron i.d.R. “da”
+        static bool seen_one = false;
+        if (!seen_one) {
+            seen_one = true;
+        } else {
+            wake_armed = false;
+            seen_one = false;
+        }
+    }
+
     return true;
 }
 
 // ---- DETERMINISTISCHE LED-DARSTELLUNG ----
-// Wird von QMK bei jedem Frame aufgerufen. Wir zeichnen ALLE Tasten so, wie wir wollen.
+// QMK ruft das pro Frame auf. Wir zeichnen exakt so wie wir wollen.
 bool rgb_matrix_indicators_user(void) {
     if (!rgb_matrix_is_enabled()) return false;
 
-    // Alles löschen (schwarz)
+    // Alles aus
     rgb_matrix_set_color_all(0, 0, 0);
 
-    // *** Layout-spezifische Indices ***
-    // Deine letzten Werte: WASD = 45,46,47,31 ; ESC = 0
+    // Layout-Indizes (deine letzten Werte)
     const uint8_t ESC_IDX = 0;
     const uint8_t W_IDX = 45, A_IDX = 46, S_IDX = 47, D_IDX = 31;
 
     switch (current_profile) {
         case P_DEFAULT:
-            // „weiß, aber dunkel“ (hier: nur Blaulast, wirkt kühl; falls echtes Weiß gewünscht: 40,40,40)
-            // Beispiel: alles sehr dunkel lassen, nur ESC als Marker
-            // -> wenn DU „alle Keys leicht weiß“ willst, nimm rgb_matrix_set_color_all(40, 40, 40) statt (0,0,0)
-            //    und überschreibe danach ESC auf Blau.
-            // rgb_matrix_set_color_all(40, 40, 40);
-            rgb_matrix_set_color(ESC_IDX, 0, 0, 20); // ESC dezent blau
+            // alles aus, nur ESC ganz leicht blau
+            rgb_matrix_set_color(ESC_IDX, 0, 0, 20);
             break;
 
         case P_GAMING:
-            // Grundfarbe: dunkles Rot auf allen
+            // dunkles Rot überall
             for (uint8_t i = 0; i < DRIVER_LED_TOTAL; i++) {
                 rgb_matrix_set_color(i, 20, 0, 0);
             }
-            // WASD heller Rot „highlighten“
+            // WASD heller
             rgb_matrix_set_color(W_IDX, 255, 0, 0);
             rgb_matrix_set_color(A_IDX, 255, 0, 0);
             rgb_matrix_set_color(S_IDX, 255, 0, 0);
@@ -210,5 +298,5 @@ bool rgb_matrix_indicators_user(void) {
             break;
     }
 
-    return false; // wir haben nur Indikatoren gesetzt, QMK kann weiter machen (Effekte sind eh aus)
+    return false;
 }
